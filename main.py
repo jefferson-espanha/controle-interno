@@ -19,6 +19,25 @@ def normalizar_texto(valor: str) -> str:
   return " ".join(texto.upper().split())
 
 
+def converter_valor_br(serie: pd.Series) -> pd.Series:
+  limpo = (
+      serie.astype(str)
+      .str.strip()
+      .str.replace(".", "", regex=False)
+      .str.replace(",", ".", regex=False)
+  )
+  return pd.to_numeric(limpo, errors="coerce").fillna(0.0)
+
+
+def formatar_moeda_brl(valor: float) -> str:
+  numero = float(valor or 0.0)
+  sinal = "-" if numero < 0 else ""
+  absoluto = abs(numero)
+  parte_inteira, parte_decimal = f"{absoluto:,.2f}".split(".")
+  inteira_br = parte_inteira.replace(",", ".")
+  return f"{sinal}R$ {inteira_br},{parte_decimal}"
+
+
 def baixar_e_extrair() -> Path | None:
   PASTA_TRABALHO.mkdir(exist_ok=True)
   EXTRACT_DIR.mkdir(exist_ok=True)
@@ -39,7 +58,14 @@ def baixar_e_extrair() -> Path | None:
 
 def carregar_francisco_morato(forcar_reprocessar: bool = False) -> pd.DataFrame:
   if CACHE_FM.exists() and not forcar_reprocessar:
-    return pd.read_parquet(CACHE_FM)
+    df_cache = pd.read_parquet(CACHE_FM)
+    if "vl_num" not in df_cache.columns and "vl_arrecadacao" in df_cache.columns:
+      df_cache["vl_num"] = converter_valor_br(df_cache["vl_arrecadacao"])
+    if "vl_num" in df_cache.columns:
+      df_cache["vl_arrecadacao_fmt"] = df_cache["vl_num"].map(
+          formatar_moeda_brl
+      )
+    return df_cache
 
   csv_files = sorted(EXTRACT_DIR.rglob("*.csv"))
   alvo = csv_files[0] if csv_files else baixar_e_extrair()
@@ -59,12 +85,9 @@ def carregar_francisco_morato(forcar_reprocessar: bool = False) -> pd.DataFrame:
     ].copy()
     if not filtrado.empty:
       if "vl_arrecadacao" in filtrado.columns:
-        filtrado["vl_num"] = (
-            filtrado["vl_arrecadacao"]
-            .astype(str)
-            .str.replace(".", "", regex=False)
-            .str.replace(",", ".", regex=False)
-            .astype(float)
+        filtrado["vl_num"] = converter_valor_br(filtrado["vl_arrecadacao"])
+        filtrado["vl_arrecadacao_fmt"] = filtrado["vl_num"].map(
+            formatar_moeda_brl
         )
       partes.append(filtrado)
 
@@ -82,36 +105,44 @@ def pagina_principal():
   status = ui.label("Carregando dados de Francisco Morato...").classes(
       "text-grey-7"
   )
-  tabela = ui.table(columns=[], rows=[]).classes("w-full")
+  tabela = ui.table(columns=[], rows=[], pagination={"rowsPerPage": 25}).classes(
+      "w-full"
+  )
 
   def atualizar_tabela(reprocessar: bool = False):
-    status.text = "Filtrando registros de Francisco Morato..."
+    status.text = "Carregando todos os registros de Francisco Morato..."
     df = carregar_francisco_morato(forcar_reprocessar=reprocessar)
     if df.empty:
       status.text = "Nenhum registro encontrado para Francisco Morato."
       tabela.rows = []
       return
 
-    colunas_exibir = [
-        c
-        for c in [
-            "ds_municipio",
-            "ds_orgao",
-            "mes_referencia",
-            "ds_categoria",
-            "ds_fonte_recurso",
-            "vl_arrecadacao",
-        ]
-        if c in df.columns
-    ]
-    tabela.columns = [
-        {"name": c, "label": c, "field": c} for c in colunas_exibir
-    ]
-    tabela.rows = df[colunas_exibir].head(200).to_dict(orient="records")
+    colunas_def = []
+    campos_dados = []
+
+    for campo, rotulo in [
+        ("ds_municipio", "Município"),
+        ("ds_orgao", "Órgão"),
+        ("mes_referencia", "Mês"),
+        ("ds_categoria", "Categoria"),
+        ("ds_fonte_recurso", "Fonte de Recurso"),
+        ("vl_arrecadacao_fmt", "Valor Arrecadado"),
+    ]:
+      if campo in df.columns:
+        campos_dados.append(campo)
+        colunas_def.append({
+            "name": campo,
+            "label": rotulo,
+            "field": campo,
+            "align": "right" if campo == "vl_arrecadacao_fmt" else "left",
+        })
+
+    tabela.columns = colunas_def
+    tabela.rows = df[campos_dados].to_dict(orient="records")
     total = df["vl_num"].sum() if "vl_num" in df.columns else 0.0
     status.text = (
-        f"Francisco Morato: {len(df)} registros | Total arrecadado: R$"
-        f" {total:,.2f} (exibindo até 200 linhas)"
+        f"Francisco Morato: {len(df)} registros carregados | Total arrecadado:"
+        f" {formatar_moeda_brl(total)}"
     )
 
   with ui.row():
