@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import os
 from pathlib import Path
 import unicodedata
@@ -51,6 +52,20 @@ def encontrar_coluna_valor(
   return None
 
 
+def escolher_csv(extract_dir: Path, nome_base: str) -> Path | None:
+  csv_files = sorted(extract_dir.rglob("*.csv"))
+  if not csv_files:
+    return None
+
+  prefixo = nome_base.split("-")[0].lower()
+  for arq in csv_files:
+    nome_lower = arq.name.lower()
+    if prefixo in nome_lower and "dicionario" not in nome_lower:
+      return arq
+
+  return csv_files[0]
+
+
 def baixar_e_extrair(url: str, nome_base: str) -> Path | None:
   PASTA_TRABALHO.mkdir(exist_ok=True)
   zip_path = PASTA_TRABALHO / f"{nome_base}.zip"
@@ -67,8 +82,11 @@ def baixar_e_extrair(url: str, nome_base: str) -> Path | None:
   with zipfile.ZipFile(zip_path, "r") as zf:
     zf.extractall(extract_dir)
 
-  csv_files = sorted(extract_dir.rglob("*.csv"))
-  return csv_files[0] if csv_files else None
+  # Remove o ZIP após extrair para economizar espaço em disco no Render
+  if zip_path.exists():
+    zip_path.unlink()
+
+  return escolher_csv(extract_dir, nome_base)
 
 
 def processar_francisco_morato(
@@ -77,7 +95,7 @@ def processar_francisco_morato(
     colunas_valor_preferenciais: list[str],
     baixar_se_ausente: bool = True,
     forcar_reprocessar: bool = False,
-) -> tuple[pd.DataFrame, str | None]:
+) -> tuple[pd.DataFrame, str | None, str]:
   extract_dir = PASTA_TRABALHO / nome_base
   cache_path = PASTA_TRABALHO / f"francisco_morato_{nome_base}.parquet"
 
@@ -87,24 +105,29 @@ def processar_francisco_morato(
     if col_val:
       df_cache["vl_num"] = converter_valor_br(df_cache[col_val])
       df_cache["vl_moeda_fmt"] = df_cache["vl_num"].map(formatar_moeda_brl)
-    return df_cache, col_val
+    return df_cache, col_val, f"Cache carregado ({cache_path.name})"
 
-  csv_files = sorted(extract_dir.rglob("*.csv"))
-  alvo = csv_files[0] if csv_files else None
+  alvo = escolher_csv(extract_dir, nome_base) if extract_dir.exists() else None
   if (not alvo or not alvo.exists()) and baixar_se_ausente:
     alvo = baixar_e_extrair(url, nome_base)
 
   if not alvo or not alvo.exists():
-    return pd.DataFrame(), None
+    return (
+        pd.DataFrame(),
+        None,
+        "Arquivo CSV ainda não disponível. Clique em 'Baixar e Filtrar'.",
+    )
 
   alvo_norm = normalizar_texto("Francisco Morato")
   partes = []
   col_val_detectada = None
 
   for chunk in pd.read_csv(
-      alvo, sep=";", encoding="latin1", chunksize=100_000, low_memory=False
+      alvo, sep=";", encoding="latin1", chunksize=50_000, low_memory=False
   ):
     if "ds_municipio" not in chunk.columns:
+      del chunk
+      gc.collect()
       continue
 
     if col_val_detectada is None:
@@ -115,16 +138,24 @@ def processar_francisco_morato(
     filtrado = chunk.loc[
         chunk["ds_municipio"].map(normalizar_texto) == alvo_norm
     ].copy()
+    del chunk
+
     if not filtrado.empty:
       if col_val_detectada and col_val_detectada in filtrado.columns:
         filtrado["vl_num"] = converter_valor_br(filtrado[col_val_detectada])
         filtrado["vl_moeda_fmt"] = filtrado["vl_num"].map(formatar_moeda_brl)
       partes.append(filtrado)
 
+    gc.collect()
+
   df_fm = pd.concat(partes, ignore_index=True) if partes else pd.DataFrame()
+  partes.clear()
+  gc.collect()
+
   if not df_fm.empty:
     df_fm.to_parquet(cache_path, index=False)
-  return df_fm, col_val_detectada
+
+  return df_fm, col_val_detectada, f"Processado de {alvo.name}"
 
 
 def montar_aba_controle(
@@ -142,12 +173,19 @@ def montar_aba_controle(
       "w-full"
   )
 
+  with ui.row():
+    btn_cache = ui.button("Carregar Cache")
+    btn_baixar = ui.button("Baixar e Filtrar")
+
   async def executar_carga(
       baixar_se_ausente: bool = False, forcar_reprocessar: bool = False
   ):
+    btn_cache.disable()
+    btn_baixar.disable()
     status.text = f"Processando {nome_base} para Francisco Morato..."
+
     try:
-      df, col_val = await asyncio.to_thread(
+      df, col_val, origem = await asyncio.to_thread(
           processar_francisco_morato,
           url,
           nome_base,
@@ -156,15 +194,20 @@ def montar_aba_controle(
           forcar_reprocessar,
       )
     except Exception as exc:
-      status.text = f"Erro ao processar {nome_base}: {exc}"
+      status.text = f"Erro em {nome_base}: {type(exc).__name__}: {exc}"
       tabela.rows = []
+      btn_cache.enable()
+      btn_baixar.enable()
       return
 
     if df.empty:
       status.text = (
-          f"Sem cache/dados ainda para {nome_base}. Use 'Baixar e Filtrar'."
+          f"{origem} — Nenhum registro encontrado para Francisco Morato em"
+          f" {nome_base}."
       )
       tabela.rows = []
+      btn_cache.enable()
+      btn_baixar.enable()
       return
 
     colunas_def = []
@@ -193,25 +236,19 @@ def montar_aba_controle(
     tabela.rows = df[campos_dados].to_dict(orient="records")
     total = df["vl_num"].sum() if "vl_num" in df.columns else 0.0
     status.text = (
-        f"Francisco Morato: {len(df)} registros | Total ({col_val or 'valor'}):"
-        f" {formatar_moeda_brl(total)}"
+        f"{origem} | Francisco Morato: {len(df)} registros | Total"
+        f" ({col_val or 'valor'}): {formatar_moeda_brl(total)}"
     )
+    btn_cache.enable()
+    btn_baixar.enable()
 
-  with ui.row():
-    ui.button(
-        "Carregar Cache",
-        on_click=lambda: executar_carga(
-            baixar_se_ausente=False, forcar_reprocessar=False
-        ),
-    )
-    ui.button(
-        "Baixar e Filtrar",
-        on_click=lambda: executar_carga(
-            baixar_se_ausente=True, forcar_reprocessar=True
-        ),
-    )
+  btn_cache.on_click(
+      lambda: executar_carga(baixar_se_ausente=False, forcar_reprocessar=False)
+  )
+  btn_baixar.on_click(
+      lambda: executar_carga(baixar_se_ausente=True, forcar_reprocessar=True)
+  )
 
-  # Tenta carregar apenas se já houver cache pronto, sem travar a abertura da página
   cache_path = PASTA_TRABALHO / f"francisco_morato_{nome_base}.parquet"
   if cache_path.exists():
     ui.timer(
