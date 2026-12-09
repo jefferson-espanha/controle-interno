@@ -3,34 +3,43 @@ import zipfile
 import pandas as pd
 import requests
 
-url = "https://transparencia.tce.sp.gov.br/sites/default/files/conjunto-dados/receitas-2025.zip"
-pasta_trabalho = Path("dados_tcesp")
-pasta_trabalho.mkdir(exist_ok=True)
+URL = "https://transparencia.tce.sp.gov.br/sites/default/files/conjunto-dados/receitas-2025.zip"
+PASTA_TRABALHO = Path("dados_tcesp")
+PASTA_TRABALHO.mkdir(exist_ok=True)
 
-zip_path = pasta_trabalho / "receitas-2025.zip"
-extract_dir = pasta_trabalho / "receitas-2025"
+ZIP_PATH = PASTA_TRABALHO / "receitas-2025.zip"
+EXTRACT_DIR = PASTA_TRABALHO / "receitas-2025"
 
-# 1. Baixa o arquivo ZIP
-with requests.get(url, stream=True, timeout=60) as resp:
-  resp.raise_for_status()
-  with open(zip_path, "wb") as f:
-    for chunk in resp.iter_content(chunk_size=1024 * 1024):
-      if chunk:
-        f.write(chunk)
 
-# 2. Extrai o conteúdo do ZIP
-extract_dir.mkdir(exist_ok=True)
-with zipfile.ZipFile(zip_path, "r") as zf:
-  zf.extractall(extract_dir)
-  arquivos_extraidos = zf.namelist()
+def coletar_e_inspecionar() -> None:
+  # 1. Baixa o arquivo ZIP em blocos
+  with requests.get(URL, stream=True, timeout=120) as resp:
+    resp.raise_for_status()
+    with open(ZIP_PATH, "wb") as f:
+      for chunk in resp.iter_content(chunk_size=1024 * 1024):
+        if chunk:
+          f.write(chunk)
 
-print("Arquivos dentro do ZIP:", arquivos_extraidos)
+  # 2. Extrai o conteúdo do ZIP
+  EXTRACT_DIR.mkdir(exist_ok=True)
+  with zipfile.ZipFile(ZIP_PATH, "r") as zf:
+    zf.extractall(EXTRACT_DIR)
+    arquivos_extraidos = zf.namelist()
 
-# 3. Localiza o primeiro arquivo de dados (ex.: .csv) e lê uma amostra
-csv_files = list(extract_dir.rglob("*.csv"))
-if csv_files:
+  print("Arquivos dentro do ZIP:", arquivos_extraidos)
+
+  # 3. Localiza o primeiro CSV e lê uma amostra
+  csv_files = sorted(EXTRACT_DIR.rglob("*.csv"))
+  if not csv_files:
+    print("Nenhum arquivo CSV encontrado após a extração.")
+    return
+
   alvo = csv_files[0]
-  # Em bases públicas brasileiras é comum usar ';' e 'latin1' ou 'utf-8'
   df_sample = pd.read_csv(alvo, sep=";", encoding="latin1", nrows=5)
+  print("Arquivo inspecionado:", alvo.name)
   print("Colunas encontradas:", list(df_sample.columns))
   print(df_sample.head())
+
+
+if __name__ == "__main__":
+  coletar_e_inspecionar()
