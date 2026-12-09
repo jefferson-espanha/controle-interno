@@ -1,3 +1,4 @@
+import asyncio
 import os
 from pathlib import Path
 import unicodedata
@@ -70,10 +71,11 @@ def baixar_e_extrair(url: str, nome_base: str) -> Path | None:
   return csv_files[0] if csv_files else None
 
 
-def carregar_francisco_morato(
+def processar_francisco_morato(
     url: str,
     nome_base: str,
     colunas_valor_preferenciais: list[str],
+    baixar_se_ausente: bool = True,
     forcar_reprocessar: bool = False,
 ) -> tuple[pd.DataFrame, str | None]:
   extract_dir = PASTA_TRABALHO / nome_base
@@ -88,7 +90,10 @@ def carregar_francisco_morato(
     return df_cache, col_val
 
   csv_files = sorted(extract_dir.rglob("*.csv"))
-  alvo = csv_files[0] if csv_files else baixar_e_extrair(url, nome_base)
+  alvo = csv_files[0] if csv_files else None
+  if (not alvo or not alvo.exists()) and baixar_se_ausente:
+    alvo = baixar_e_extrair(url, nome_base)
+
   if not alvo or not alvo.exists():
     return pd.DataFrame(), None
 
@@ -130,19 +135,25 @@ def montar_aba_controle(
     colunas_contexto: list[tuple[str, str]],
 ):
   ui.label(titulo).classes("text-h6 font-bold")
-  status = ui.label("Aguardando carregamento...").classes("text-grey-7")
+  status = ui.label(
+      "Clique em 'Carregar Cache' ou 'Baixar e Filtrar'."
+  ).classes("text-grey-7")
   tabela = ui.table(columns=[], rows=[], pagination={"rowsPerPage": 25}).classes(
       "w-full"
   )
 
-  def atualizar(reprocessar: bool = False):
-    status.text = f"Carregando registros de {titulo}..."
+  async def executar_carga(
+      baixar_se_ausente: bool = False, forcar_reprocessar: bool = False
+  ):
+    status.text = f"Processando {nome_base} para Francisco Morato..."
     try:
-      df, col_val = carregar_francisco_morato(
-          url=url,
-          nome_base=nome_base,
-          colunas_valor_preferenciais=colunas_valor_preferenciais,
-          forcar_reprocessar=reprocessar,
+      df, col_val = await asyncio.to_thread(
+          processar_francisco_morato,
+          url,
+          nome_base,
+          colunas_valor_preferenciais,
+          baixar_se_ausente,
+          forcar_reprocessar,
       )
     except Exception as exc:
       status.text = f"Erro ao processar {nome_base}: {exc}"
@@ -151,7 +162,7 @@ def montar_aba_controle(
 
     if df.empty:
       status.text = (
-          f"Nenhum registro encontrado para Francisco Morato em {nome_base}."
+          f"Sem cache/dados ainda para {nome_base}. Use 'Baixar e Filtrar'."
       )
       tabela.rows = []
       return
@@ -187,13 +198,29 @@ def montar_aba_controle(
     )
 
   with ui.row():
-    ui.button("Carregar / Cache", on_click=lambda: atualizar(False))
     ui.button(
-        "Baixar ZIP e refiltrar",
-        on_click=lambda: (baixar_e_extrair(url, nome_base), atualizar(True)),
+        "Carregar Cache",
+        on_click=lambda: executar_carga(
+            baixar_se_ausente=False, forcar_reprocessar=False
+        ),
+    )
+    ui.button(
+        "Baixar e Filtrar",
+        on_click=lambda: executar_carga(
+            baixar_se_ausente=True, forcar_reprocessar=True
+        ),
     )
 
-  atualizar(False)
+  # Tenta carregar apenas se já houver cache pronto, sem travar a abertura da página
+  cache_path = PASTA_TRABALHO / f"francisco_morato_{nome_base}.parquet"
+  if cache_path.exists():
+    ui.timer(
+        0.1,
+        lambda: executar_carga(
+            baixar_se_ausente=False, forcar_reprocessar=False
+        ),
+        once=True,
+    )
 
 
 @ui.page("/")
