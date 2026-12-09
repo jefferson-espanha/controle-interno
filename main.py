@@ -52,6 +52,13 @@ def encontrar_coluna_valor(
   return None
 
 
+def encontrar_coluna_municipio(df: pd.DataFrame) -> str | None:
+  for col in df.columns:
+    if "municipio" in col.lower():
+      return col
+  return None
+
+
 def escolher_csv(extract_dir: Path, nome_base: str) -> Path | None:
   csv_files = sorted(extract_dir.rglob("*.csv"))
   if not csv_files:
@@ -82,7 +89,6 @@ def baixar_e_extrair(url: str, nome_base: str) -> Path | None:
   with zipfile.ZipFile(zip_path, "r") as zf:
     zf.extractall(extract_dir)
 
-  # Remove o ZIP após extrair para economizar espaço em disco no Render
   if zip_path.exists():
     zip_path.unlink()
 
@@ -100,12 +106,17 @@ def processar_francisco_morato(
   cache_path = PASTA_TRABALHO / f"francisco_morato_{nome_base}.parquet"
 
   if cache_path.exists() and not forcar_reprocessar:
-    df_cache = pd.read_parquet(cache_path)
-    col_val = encontrar_coluna_valor(df_cache, colunas_valor_preferenciais)
-    if col_val:
-      df_cache["vl_num"] = converter_valor_br(df_cache[col_val])
-      df_cache["vl_moeda_fmt"] = df_cache["vl_num"].map(formatar_moeda_brl)
-    return df_cache, col_val, f"Cache carregado ({cache_path.name})"
+    try:
+      df_cache = pd.read_parquet(cache_path)
+      if not df_cache.empty:
+        col_val = encontrar_coluna_valor(df_cache, colunas_valor_preferenciais)
+        if col_val:
+          df_cache["vl_num"] = converter_valor_br(df_cache[col_val])
+          df_cache["vl_moeda_fmt"] = df_cache["vl_num"].map(formatar_moeda_brl)
+        return df_cache, col_val, f"Cache ({cache_path.name})"
+    except Exception:
+      # Se o cache estiver corrompido, segue para reprocessar
+      pass
 
   alvo = escolher_csv(extract_dir, nome_base) if extract_dir.exists() else None
   if (not alvo or not alvo.exists()) and baixar_se_ausente:
@@ -115,17 +126,21 @@ def processar_francisco_morato(
     return (
         pd.DataFrame(),
         None,
-        "Arquivo CSV ainda não disponível. Clique em 'Baixar e Filtrar'.",
+        "Ainda não baixado. Clique em 'Baixar e Filtrar'.",
     )
 
   alvo_norm = normalizar_texto("Francisco Morato")
   partes = []
   col_val_detectada = None
+  col_mun_detectada = None
 
   for chunk in pd.read_csv(
       alvo, sep=";", encoding="latin1", chunksize=50_000, low_memory=False
   ):
-    if "ds_municipio" not in chunk.columns:
+    if col_mun_detectada is None:
+      col_mun_detectada = encontrar_coluna_municipio(chunk)
+
+    if not col_mun_detectada or col_mun_detectada not in chunk.columns:
       del chunk
       gc.collect()
       continue
@@ -136,7 +151,7 @@ def processar_francisco_morato(
       )
 
     filtrado = chunk.loc[
-        chunk["ds_municipio"].map(normalizar_texto) == alvo_norm
+        chunk[col_mun_detectada].map(normalizar_texto) == alvo_norm
     ].copy()
     del chunk
 
@@ -155,7 +170,7 @@ def processar_francisco_morato(
   if not df_fm.empty:
     df_fm.to_parquet(cache_path, index=False)
 
-  return df_fm, col_val_detectada, f"Processado de {alvo.name}"
+  return df_fm, col_val_detectada, f"CSV ({alvo.name})"
 
 
 def montar_aba_controle(
@@ -164,6 +179,7 @@ def montar_aba_controle(
     nome_base: str,
     colunas_valor_preferenciais: list[str],
     colunas_contexto: list[tuple[str, str]],
+    auto_baixar_no_inicio: bool = False,
 ):
   ui.label(titulo).classes("text-h6 font-bold")
   status = ui.label(
@@ -202,7 +218,7 @@ def montar_aba_controle(
 
     if df.empty:
       status.text = (
-          f"{origem} — Nenhum registro encontrado para Francisco Morato em"
+          f"{origem} — Sem registros carregados para Francisco Morato em"
           f" {nome_base}."
       )
       tabela.rows = []
@@ -222,6 +238,15 @@ def montar_aba_controle(
             "field": campo,
             "align": "left",
         })
+
+    # Garante que ao menos alguma coluna apareça mesmo que os nomes do CSV variem
+    if not campos_dados:
+      for col in list(df.columns)[:6]:
+        if col not in ("vl_num", "vl_moeda_fmt"):
+          campos_dados.append(col)
+          colunas_def.append(
+              {"name": col, "label": col, "field": col, "align": "left"}
+          )
 
     if "vl_moeda_fmt" in df.columns:
       campos_dados.append("vl_moeda_fmt")
@@ -250,11 +275,11 @@ def montar_aba_controle(
   )
 
   cache_path = PASTA_TRABALHO / f"francisco_morato_{nome_base}.parquet"
-  if cache_path.exists():
+  if cache_path.exists() or auto_baixar_no_inicio:
     ui.timer(
-        0.1,
+        0.2,
         lambda: executar_carga(
-            baixar_se_ausente=False, forcar_reprocessar=False
+            baixar_se_ausente=auto_baixar_no_inicio, forcar_reprocessar=False
         ),
         once=True,
     )
@@ -284,6 +309,7 @@ def pagina_principal():
               ("ds_categoria", "Categoria"),
               ("ds_fonte_recurso", "Fonte de Recurso"),
           ],
+          auto_baixar_no_inicio=True,
       )
 
     with ui.tab_panel(aba_despesas):
@@ -305,6 +331,7 @@ def pagina_principal():
               ("ds_fornecedor", "Fornecedor"),
               ("ds_elemento", "Elemento"),
           ],
+          auto_baixar_no_inicio=False,
       )
 
 
