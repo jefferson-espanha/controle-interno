@@ -18,6 +18,7 @@ URL_CSV_DESPESAS = (
     f"https://docs.google.com/spreadsheets/d/{SHEET_ID_DESPESAS}/export?format=csv"
 )
 
+REFERENCIA_DESPESA_TCE = 636364323.86
 PASTA_CACHE = Path("dados_tcesp")
 
 
@@ -64,13 +65,19 @@ def calcular_fases_despesa(df_completo: pd.DataFrame) -> dict[str, float]:
   if "tp_despesa" in df_completo.columns:
     fases_norm = df_completo["tp_despesa"].map(normalizar_texto)
     totais["empenhado"] = float(
-        df_completo.loc[fases_norm.str.contains("EMPENH", na=False), "vl_num"].sum()
+        df_completo.loc[
+            fases_norm.str.contains("EMPENH", na=False), "vl_num"
+        ].sum()
     )
     totais["liquidado"] = float(
-        df_completo.loc[fases_norm.str.contains("LIQUID", na=False), "vl_num"].sum()
+        df_completo.loc[
+            fases_norm.str.contains("LIQUID", na=False), "vl_num"
+        ].sum()
     )
     totais["pago"] = float(
-        df_completo.loc[fases_norm.str.contains("PAGO|PAGAM", na=False), "vl_num"].sum()
+        df_completo.loc[
+            fases_norm.str.contains("PAGO|PAGAM", na=False), "vl_num"
+        ].sum()
     )
     totais["anulado"] = float(
         df_completo.loc[
@@ -117,17 +124,88 @@ def carregar_planilha_drive(
   return df, "Google Drive (Sheets CSV)"
 
 
-def montar_aba_receitas():
+def construir_resumo_mensal(
+    df_rec: pd.DataFrame, df_desp: pd.DataFrame
+) -> list[dict]:
+  meses_map: dict[int, dict] = {}
+
+  def garantir_mes(mes_num: int, rotulo: str) -> dict:
+    if mes_num not in meses_map:
+      meses_map[mes_num] = {
+          "mes_num": mes_num,
+          "mes": rotulo or f"Mês {mes_num}",
+          "receita_num": 0.0,
+          "empenhado_num": 0.0,
+          "liquidado_num": 0.0,
+          "pago_num": 0.0,
+          "anulado_num": 0.0,
+      }
+    return meses_map[mes_num]
+
+  if not df_rec.empty and "vl_num" in df_rec.columns:
+    for _, row in df_rec.iterrows():
+      try:
+        m = int(float(str(row.get("mes_referencia", "0")).replace(",", ".")))
+      except ValueError:
+        m = 0
+      rot = str(row.get("mes_ref_extenso", "") or f"Mês {m}")
+      garantir_mes(m, rot)["receita_num"] += float(row["vl_num"] or 0.0)
+
+  if not df_desp.empty and "vl_num" in df_desp.columns:
+    for _, row in df_desp.iterrows():
+      try:
+        m = int(float(str(row.get("mes_referencia", "0")).replace(",", ".")))
+      except ValueError:
+        m = 0
+      rot = str(row.get("mes_ref_extenso", "") or f"Mês {m}")
+      item = garantir_mes(m, rot)
+      fase = normalizar_texto(row.get("tp_despesa", ""))
+      val = float(row["vl_num"] or 0.0)
+      if "EMPENH" in fase:
+        item["empenhado_num"] += val
+      elif "LIQUID" in fase:
+        item["liquidado_num"] += val
+      elif "PAGO" in fase or "PAGAM" in fase:
+        item["pago_num"] += val
+      elif "ANUL" in fase or "ESTORN" in fase or "CANCEL" in fase:
+        item["anulado_num"] += val
+
+  linhas = []
+  for m in sorted(meses_map.keys()):
+    d = meses_map[m]
+    saldo = d["receita_num"] - d["pago_num"]
+    linhas.append({
+        "mes": d["mes"],
+        "receita_fmt": formatar_moeda_brl(d["receita_num"]),
+        "empenhado_fmt": formatar_moeda_brl(d["empenhado_num"]),
+        "liquidado_fmt": formatar_moeda_brl(d["liquidado_num"]),
+        "pago_fmt": formatar_moeda_brl(d["pago_num"]),
+        "anulado_fmt": formatar_moeda_brl(d["anulado_num"]),
+        "saldo_fmt": formatar_moeda_brl(saldo),
+    })
+  return linhas
+
+
+def montar_aba_receitas(estado_global: dict):
   ui.label("Receitas — Francisco Morato").classes("text-h6 font-bold")
   status = ui.label("Carregando receitas de Francisco Morato...").classes(
       "text-grey-7"
   )
+  lbl_negativos = ui.label("Estornos / Receitas Negativas: 0").classes(
+      "font-bold text-negative"
+  )
+
+  with ui.row().classes("items-center gap-4 my-2"):
+    busca_rec = ui.input(
+        label="Buscar (órgão, categoria, fonte, tipo)",
+        placeholder="Ex.: ISSQN, FPM, Saúde...",
+    ).classes("w-72")
+    apenas_negativos = ui.checkbox("Apenas valores negativos / estornos")
+    btn_atualizar = ui.button("Atualizar do Google Drive")
+
   tabela = ui.table(columns=[], rows=[], pagination={"rowsPerPage": 25}).classes(
       "w-full"
   )
-
-  with ui.row():
-    btn_atualizar = ui.button("Atualizar do Google Drive")
 
   colunas_contexto = [
       ("mes_ref_extenso", "Mês"),
@@ -137,6 +215,70 @@ def montar_aba_receitas():
       ("ds_fonte_recurso", "Fonte de Recurso"),
       ("ds_tipo", "Tipo / Alínea"),
   ]
+
+  def aplicar_filtros_rec():
+    df_full = estado_global["df_rec"]
+    origem = estado_global["origem_rec"]
+    if df_full.empty:
+      tabela.rows = []
+      return
+
+    df_view = df_full.copy()
+    if apenas_negativos.value and "vl_num" in df_view.columns:
+      df_view = df_view.loc[df_view["vl_num"] < 0]
+
+    termo = normalizar_texto(busca_rec.value)
+    if termo:
+      cols_busca = [
+          c
+          for c in [
+              "mes_ref_extenso",
+              "ds_orgao",
+              "ds_poder",
+              "ds_categoria",
+              "ds_fonte_recurso",
+              "ds_tipo",
+          ]
+          if c in df_view.columns
+      ]
+      if cols_busca:
+        mascara = pd.Series(False, index=df_view.index)
+        for c in cols_busca:
+          mascara = mascara | df_view[c].fillna("").map(
+              normalizar_texto
+          ).str.contains(termo, regex=False)
+        df_view = df_view.loc[mascara]
+
+    colunas_def = []
+    campos_dados = []
+    for campo, rotulo in colunas_contexto:
+      if campo in df_view.columns:
+        campos_dados.append(campo)
+        colunas_def.append({
+            "name": campo,
+            "label": rotulo,
+            "field": campo,
+            "align": "left",
+        })
+    if "vl_moeda_fmt" in df_view.columns:
+      campos_dados.append("vl_moeda_fmt")
+      colunas_def.append({
+          "name": "vl_moeda_fmt",
+          "label": "Valor Arrecadado",
+          "field": "vl_moeda_fmt",
+          "align": "right",
+      })
+
+    tabela.columns = colunas_def
+    tabela.rows = df_view[campos_dados].fillna("").to_dict(orient="records")
+    total = df_view["vl_num"].sum() if "vl_num" in df_view.columns else 0.0
+    status.text = (
+        f"{origem} | Exibindo {len(df_view)} de {len(df_full)} registros | "
+        f"Total Arrecadado: {formatar_moeda_brl(total)}"
+    )
+
+  busca_rec.on_value_change(lambda _: aplicar_filtros_rec())
+  apenas_negativos.on_value_change(lambda _: aplicar_filtros_rec())
 
   async def rodar_carga(usar_cache: bool = True):
     btn_atualizar.disable()
@@ -155,63 +297,62 @@ def montar_aba_receitas():
       btn_atualizar.enable()
       return
 
-    if df.empty:
-      status.text = f"{origem} — Nenhum registro encontrado para Francisco Morato."
-      tabela.rows = []
-      btn_atualizar.enable()
-      return
+    estado_global["df_rec"] = df
+    estado_global["origem_rec"] = origem
 
-    colunas_def = []
-    campos_dados = []
-    for campo, rotulo in colunas_contexto:
-      if campo in df.columns:
-        campos_dados.append(campo)
-        colunas_def.append({
-            "name": campo,
-            "label": rotulo,
-            "field": campo,
-            "align": "left",
-        })
-    if "vl_moeda_fmt" in df.columns:
-      campos_dados.append("vl_moeda_fmt")
-      colunas_def.append({
-          "name": "vl_moeda_fmt",
-          "label": "Valor Arrecadado",
-          "field": "vl_moeda_fmt",
-          "align": "right",
-      })
+    if not df.empty and "vl_num" in df.columns:
+      neg_df = df.loc[df["vl_num"] < 0]
+      lbl_negativos.text = (
+          f"Estornos / Receitas Negativas: {len(neg_df)} registros "
+          f"({formatar_moeda_brl(float(neg_df['vl_num'].sum()))})"
+      )
 
-    tabela.columns = colunas_def
-    tabela.rows = df[campos_dados].fillna("").to_dict(orient="records")
-    total = df["vl_num"].sum() if "vl_num" in df.columns else 0.0
-    status.text = (
-        f"{origem} | Francisco Morato: {len(df)} registros | "
-        f"Total Arrecadado: {formatar_moeda_brl(total)}"
-    )
+    aplicar_filtros_rec()
+    if estado_global.get("refresh_mensal"):
+      estado_global["refresh_mensal"]()
     btn_atualizar.enable()
 
   btn_atualizar.on_click(lambda: rodar_carga(usar_cache=False))
   ui.timer(0.15, lambda: rodar_carga(usar_cache=True), once=True)
 
 
-def montar_aba_despesas():
+def montar_aba_despesas(estado_global: dict):
   ui.label("Despesas — Francisco Morato").classes("text-h6 font-bold")
   status = ui.label("Carregando despesas de Francisco Morato...").classes(
       "text-grey-7"
   )
 
   with ui.row().classes("w-full gap-4 my-2"):
-    lbl_empenhado = ui.label("Empenhado: R$ 0,00").classes("font-bold text-primary")
+    lbl_empenhado = ui.label("Empenhado: R$ 0,00").classes(
+        "font-bold text-primary"
+    )
     lbl_liquidado = ui.label("Liquidado: R$ 0,00").classes("font-bold text-info")
     lbl_pago = ui.label("Pago: R$ 0,00").classes("font-bold text-positive")
-    lbl_anulado = ui.label("Anulado: R$ 0,00").classes("font-bold text-negative")
+    lbl_anulado = ui.label("Anulado: R$ 0,00").classes(
+        "font-bold text-negative"
+    )
 
-  with ui.row().classes("items-center gap-4"):
+  lbl_reconciliacao = ui.label(
+      f"Referência TCE-SP: {formatar_moeda_brl(REFERENCIA_DESPESA_TCE)} | "
+      "Diferença vs. Empenhado: R$ 0,00"
+  ).classes("text-caption text-grey-8")
+
+  with ui.row().classes("items-center gap-4 my-2"):
     seletor_fase = ui.select(
-        options=["Todas as Fases", "Empenhado", "Liquidado", "Pago", "Anulado"],
+        options=[
+            "Todas as Fases",
+            "Empenhado",
+            "Liquidado",
+            "Pago",
+            "Anulado",
+        ],
         value="Empenhado",
-        label="Filtrar tabela por fase",
-    ).classes("w-56")
+        label="Fase",
+    ).classes("w-48")
+    busca_desp = ui.input(
+        label="Buscar (credor, histórico, modalidade, elemento, função)",
+        placeholder="Ex.: DISPENSA, LOCAÇÃO, UNIFORME...",
+    ).classes("w-80")
     btn_atualizar = ui.button("Atualizar do Google Drive")
 
   tabela = ui.table(columns=[], rows=[], pagination={"rowsPerPage": 25}).classes(
@@ -226,23 +367,28 @@ def montar_aba_despesas():
       ("ds_funcao_governo", "Função"),
       ("ds_modalidade_lic", "Modalidade"),
       ("ds_elemento", "Elemento"),
+      ("historico_despesa", "Histórico"),
   ]
 
-  estado = {"df": pd.DataFrame(), "origem": ""}
-
-  def aplicar_filtro_tabela():
-    df_full = estado["df"]
-    origem = estado["origem"]
+  def aplicar_filtros_desp():
+    df_full = estado_global["df_desp"]
+    origem = estado_global["origem_desp"]
     if df_full.empty:
       tabela.rows = []
       return
 
     fase_escolhida = seletor_fase.value
-    if fase_escolhida and fase_escolhida != "Todas as Fases" and "tp_despesa" in df_full.columns:
+    if (
+        fase_escolhida
+        and fase_escolhida != "Todas as Fases"
+        and "tp_despesa" in df_full.columns
+    ):
       fases_norm = df_full["tp_despesa"].map(normalizar_texto)
       chave = normalizar_texto(fase_escolhida)
       if chave == "PAGO":
-        df_view = df_full.loc[fases_norm.str.contains("PAGO|PAGAM", na=False)].copy()
+        df_view = df_full.loc[
+            fases_norm.str.contains("PAGO|PAGAM", na=False)
+        ].copy()
       elif chave == "ANULADO":
         df_view = df_full.loc[
             fases_norm.str.contains("ANUL|ESTORN|CANCEL", na=False)
@@ -252,7 +398,31 @@ def montar_aba_despesas():
             fases_norm.str.contains(chave[:6], na=False)
         ].copy()
     else:
-      df_view = df_full
+      df_view = df_full.copy()
+
+    termo = normalizar_texto(busca_desp.value)
+    if termo:
+      cols_busca = [
+          c
+          for c in [
+              "mes_ref_extenso",
+              "tp_despesa",
+              "nr_empenho",
+              "ds_despesa",
+              "ds_funcao_governo",
+              "ds_modalidade_lic",
+              "ds_elemento",
+              "historico_despesa",
+          ]
+          if c in df_view.columns
+      ]
+      if cols_busca:
+        mascara = pd.Series(False, index=df_view.index)
+        for c in cols_busca:
+          mascara = mascara | df_view[c].fillna("").map(
+              normalizar_texto
+          ).str.contains(termo, regex=False)
+        df_view = df_view.loc[mascara]
 
     colunas_def = []
     campos_dados = []
@@ -282,7 +452,8 @@ def montar_aba_despesas():
         f"({fase_escolhida}) | Subtotal exibido: {formatar_moeda_brl(subtotal)}"
     )
 
-  seletor_fase.on_value_change(lambda _: aplicar_filtro_tabela())
+  seletor_fase.on_value_change(lambda _: aplicar_filtros_desp())
+  busca_desp.on_value_change(lambda _: aplicar_filtros_desp())
 
   async def rodar_carga(usar_cache: bool = True):
     btn_atualizar.disable()
@@ -301,20 +472,216 @@ def montar_aba_despesas():
       btn_atualizar.enable()
       return
 
-    estado["df"] = df
-    estado["origem"] = origem
+    estado_global["df_desp"] = df
+    estado_global["origem_desp"] = origem
 
     totais = calcular_fases_despesa(df)
-    lbl_empenhado.text = f"Empenhado: {formatar_moeda_brl(totais['empenhado'])}"
-    lbl_liquidado.text = f"Liquidado: {formatar_moeda_brl(totais['liquidado'])}"
+    lbl_empenhado.text = (
+        f"Empenhado: {formatar_moeda_brl(totais['empenhado'])}"
+    )
+    lbl_liquidado.text = (
+        f"Liquidado: {formatar_moeda_brl(totais['liquidado'])}"
+    )
     lbl_pago.text = f"Pago: {formatar_moeda_brl(totais['pago'])}"
     lbl_anulado.text = f"Anulado: {formatar_moeda_brl(totais['anulado'])}"
 
-    aplicar_filtro_tabela()
+    diff_tce = totais["empenhado"] - REFERENCIA_DESPESA_TCE
+    lbl_reconciliacao.text = (
+        f"Referência TCE-SP: {formatar_moeda_brl(REFERENCIA_DESPESA_TCE)} | "
+        f"Diferença (Empenhado - TCE): {formatar_moeda_brl(diff_tce)}"
+    )
+
+    aplicar_filtros_desp()
+    if estado_global.get("refresh_mensal"):
+      estado_global["refresh_mensal"]()
+    if estado_global.get("refresh_alertas"):
+      estado_global["refresh_alertas"]()
     btn_atualizar.enable()
 
   btn_atualizar.on_click(lambda: rodar_carga(usar_cache=False))
-  ui.timer(0.15, lambda: rodar_carga(usar_cache=True), once=True)
+  ui.timer(0.25, lambda: rodar_carga(usar_cache=True), once=True)
+
+
+def montar_aba_mensal(estado_global: dict):
+  ui.label("Comparativo Mensal — Receitas x Despesas").classes(
+      "text-h6 font-bold"
+  )
+  colunas_mensal = [
+      {"name": "mes", "label": "Mês", "field": "mes", "align": "left"},
+      {
+          "name": "receita_fmt",
+          "label": "Arrecadado",
+          "field": "receita_fmt",
+          "align": "right",
+      },
+      {
+          "name": "empenhado_fmt",
+          "label": "Empenhado",
+          "field": "empenhado_fmt",
+          "align": "right",
+      },
+      {
+          "name": "liquidado_fmt",
+          "label": "Liquidado",
+          "field": "liquidado_fmt",
+          "align": "right",
+      },
+      {
+          "name": "pago_fmt",
+          "label": "Pago",
+          "field": "pago_fmt",
+          "align": "right",
+      },
+      {
+          "name": "anulado_fmt",
+          "label": "Anulado",
+          "field": "anulado_fmt",
+          "align": "right",
+      },
+      {
+          "name": "saldo_fmt",
+          "label": "Saldo (Arrecadado - Pago)",
+          "field": "saldo_fmt",
+          "align": "right",
+      },
+  ]
+  tabela_mensal = ui.table(
+      columns=colunas_mensal, rows=[], pagination={"rowsPerPage": 12}
+  ).classes("w-full")
+
+  def atualizar_mensal():
+    tabela_mensal.rows = construir_resumo_mensal(
+        estado_global.get("df_rec", pd.DataFrame()),
+        estado_global.get("df_desp", pd.DataFrame()),
+    )
+
+  estado_global["refresh_mensal"] = atualizar_mensal
+  ui.timer(0.35, atualizar_mensal, once=True)
+
+
+def montar_aba_alertas(estado_global: dict):
+  ui.label("Alertas e Concentração — Controle Interno").classes(
+      "text-h6 font-bold"
+  )
+
+  ui.label("1. Contratações Diretas (Dispensa / Inexigível) — Maiores Valores").classes(
+      "text-subtitle1 font-bold mt-2"
+  )
+  tab_diretas = ui.table(
+      columns=[
+          {"name": "mes", "label": "Mês", "field": "mes", "align": "left"},
+          {
+              "name": "credor",
+              "label": "Credor",
+              "field": "credor",
+              "align": "left",
+          },
+          {
+              "name": "modalidade",
+              "label": "Modalidade",
+              "field": "modalidade",
+              "align": "left",
+          },
+          {
+              "name": "valor_fmt",
+              "label": "Valor",
+              "field": "valor_fmt",
+              "align": "right",
+          },
+      ],
+      rows=[],
+      pagination={"rowsPerPage": 10},
+  ).classes("w-full")
+
+  ui.label("2. Top 10 Credores por Valor").classes(
+      "text-subtitle1 font-bold mt-4"
+  )
+  tab_credores = ui.table(
+      columns=[
+          {
+              "name": "credor",
+              "label": "Credor",
+              "field": "credor",
+              "align": "left",
+          },
+          {
+              "name": "valor_fmt",
+              "label": "Total",
+              "field": "valor_fmt",
+              "align": "right",
+          },
+      ],
+      rows=[],
+      pagination={"rowsPerPage": 10},
+  ).classes("w-full")
+
+  ui.label("3. Execução por Função de Governo").classes(
+      "text-subtitle1 font-bold mt-4"
+  )
+  tab_funcoes = ui.table(
+      columns=[
+          {
+              "name": "funcao",
+              "label": "Função",
+              "field": "funcao",
+              "align": "left",
+          },
+          {
+              "name": "valor_fmt",
+              "label": "Total",
+              "field": "valor_fmt",
+              "align": "right",
+          },
+      ],
+      rows=[],
+      pagination={"rowsPerPage": 10},
+  ).classes("w-full")
+
+  def atualizar_alertas():
+    df_desp = estado_global.get("df_desp", pd.DataFrame())
+    if df_desp.empty or "vl_num" not in df_desp.columns:
+      return
+
+    if "ds_modalidade_lic" in df_desp.columns:
+      mod_norm = df_desp["ds_modalidade_lic"].fillna("").map(normalizar_texto)
+      diretas = df_desp.loc[
+          mod_norm.str.contains("DISPENSA|INEXIGIVEL", na=False)
+      ].sort_values("vl_num", ascending=False).head(15)
+      tab_diretas.rows = [
+          {
+              "mes": str(r.get("mes_ref_extenso", "")),
+              "credor": str(r.get("ds_despesa", "")),
+              "modalidade": str(r.get("ds_modalidade_lic", "")),
+              "valor_fmt": formatar_moeda_brl(float(r["vl_num"])),
+          }
+          for _, r in diretas.iterrows()
+      ]
+
+    if "ds_despesa" in df_desp.columns:
+      top_cred = (
+          df_desp.groupby("ds_despesa", dropna=False)["vl_num"]
+          .sum()
+          .sort_values(ascending=False)
+          .head(10)
+      )
+      tab_credores.rows = [
+          {"credor": str(k or "Não informado"), "valor_fmt": formatar_moeda_brl(float(v))}
+          for k, v in top_cred.items()
+      ]
+
+    if "ds_funcao_governo" in df_desp.columns:
+      top_func = (
+          df_desp.groupby("ds_funcao_governo", dropna=False)["vl_num"]
+          .sum()
+          .sort_values(ascending=False)
+      )
+      tab_funcoes.rows = [
+          {"funcao": str(k or "Não informada"), "valor_fmt": formatar_moeda_brl(float(v))}
+          for k, v in top_func.items()
+      ]
+
+  estado_global["refresh_alertas"] = atualizar_alertas
+  ui.timer(0.4, atualizar_alertas, once=True)
 
 
 @ui.page("/")
@@ -322,17 +689,26 @@ def pagina_principal():
   ui.label("Controle Interno — Francisco Morato (2026)").classes(
       "text-h5 font-bold"
   )
+  estado_global: dict = {}
 
   with ui.tabs().classes("w-full") as abas:
     aba_receitas = ui.tab("Receitas")
     aba_despesas = ui.tab("Despesas")
+    aba_mensal = ui.tab("Mensal (Rec x Desp)")
+    aba_alertas = ui.tab("Alertas e Concentração")
 
   with ui.tab_panels(abas, value=aba_receitas).classes("w-full"):
     with ui.tab_panel(aba_receitas):
-      montar_aba_receitas()
+      montar_aba_receitas(estado_global)
 
     with ui.tab_panel(aba_despesas):
-      montar_aba_despesas()
+      montar_aba_despesas(estado_global)
+
+    with ui.tab_panel(aba_mensal):
+      montar_aba_mensal(estado_global)
+
+    with ui.tab_panel(aba_alertas):
+      montar_aba_alertas(estado_global)
 
 
 ui.run(
